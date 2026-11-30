@@ -4,7 +4,15 @@ Modelos para coleta e armazenamento de dados de múltiplos endpoints.
 from pathlib import Path
 
 from django.core.exceptions import ValidationError
-from django.db import models, transaction
+from django.db import (
+    DEFAULT_DB_ALIAS,
+    InterfaceError,
+    OperationalError,
+    close_old_connections,
+    connections,
+    models,
+    transaction,
+)
 from django.utils import timezone
 from django.utils.translation import gettext_lazy as _
 from modelcluster.models import ClusterableModel
@@ -14,7 +22,13 @@ from wagtail.models import ParentalKey
 from core.forms import CoreAdminModelForm
 from core.models import CommonControlField
 from harvest.global_metrics.constants import SUPPORTED_EXTENSIONS
+from harvest.global_metrics.indexing import (
+    GlobalMetricsIndexingError,
+    validate_file_obj,
+)
 from harvest.storage import global_metrics_upload_path, overwrite_media_storage
+
+DB_FINALIZATION_MAX_ATTEMPTS = 3
 
 
 class HarvestStatus(models.TextChoices):
@@ -89,18 +103,39 @@ class GlobalMetricsUploadFile(CommonControlField):
 
     def clean(self):
         super().clean()
-        if not self.file:
+        upload = self.file
+        if not upload:
             return
 
-        extension = Path(self.file.name).suffix.lower()
+        extension = Path(upload.name).suffix.lower()
         if extension not in SUPPORTED_EXTENSIONS:
             raise ValidationError(
                 {"file": _("Envie um arquivo com extensão .csv ou .xlsx.")}
             )
-        if self.file.size == 0:
+
+        if upload.size == 0:
             raise ValidationError({"file": _("O arquivo enviado está vazio.")})
 
+        if upload._committed and not self._state.adding:
+            return
+
+        was_closed = upload.closed
+        if was_closed:
+            upload.open("rb")
+
+        try:
+            validate_file_obj(upload, upload.name)
+        except GlobalMetricsIndexingError as exc:
+            raise ValidationError({"file": str(exc)}) from exc
+        finally:
+            if was_closed:
+                upload.close()
+
     def save(self, *args, **kwargs):
+        update_fields = kwargs.get("update_fields")
+        if update_fields is not None and "file" not in update_fields:
+            return super().save(*args, **kwargs)
+
         replaced_existing = self._reuse_existing_by_filename()
         should_process = self._should_enqueue_processing()
         if should_process or replaced_existing:
@@ -145,8 +180,26 @@ class GlobalMetricsUploadFile(CommonControlField):
         return True
 
     def mark_processed(self):
+        connection = connections[self._state.db or DEFAULT_DB_ALIAS]
+        if not connection.in_atomic_block:
+            close_old_connections()
+
+        previous_status = self.status
         self.status = True
-        self.save(update_fields=["status", "updated"])
+
+        for attempt in range(1, DB_FINALIZATION_MAX_ATTEMPTS + 1):
+            try:
+                self.save(update_fields=["status", "updated"])
+                return
+            except (OperationalError, InterfaceError):
+                # A reconexão não pode recuperar uma transação em andamento.
+                if (
+                    connection.in_atomic_block
+                    or attempt == DB_FINALIZATION_MAX_ATTEMPTS
+                ):
+                    self.status = previous_status
+                    raise
+                connection.close()
 
     def save_stats(self, stats):
         self.stats = stats or {}

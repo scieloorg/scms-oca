@@ -1,19 +1,21 @@
 import csv
 import hashlib
-import importlib
 import io
 import json
 import logging
+from contextlib import closing
 from datetime import date, datetime
 from pathlib import Path
 
 from django.conf import settings
 from opensearchpy.helpers import streaming_bulk
+from python_calamine import CalamineError, CalamineWorkbook
 from slugify import slugify
 
 from harvest.global_metrics.constants import (
     GLOBAL_METRICS_CSV_DELIMITER,
     GLOBAL_METRICS_REQUIRED_COLUMNS,
+    SUPPORTED_EXTENSIONS,
 )
 from harvest.global_metrics.parsing import as_values, issn_terms
 from search_gateway.client import get_opensearch_client
@@ -45,7 +47,7 @@ def index_file_obj(
         rows=iter_file_rows(
             file_obj=file_obj,
             file_name=file_name,
-            required_columns=required_columns or GLOBAL_METRICS_REQUIRED_COLUMNS,
+            required_columns=required_columns,
         ),
         file_name=file_name,
         extension=_get_supported_extension(file_name),
@@ -56,11 +58,21 @@ def index_file_obj(
 
 def iter_file_rows(file_obj, file_name, required_columns=None):
     extension = _get_supported_extension(file_name)
-    yield from _iter_rows(
-        file_obj=file_obj,
-        extension=extension,
-        required_columns=required_columns or GLOBAL_METRICS_REQUIRED_COLUMNS,
-    )
+    required_columns = required_columns or GLOBAL_METRICS_REQUIRED_COLUMNS
+    file_obj.seek(0)
+
+    if extension == ".csv":
+        yield from _iter_csv_rows(file_obj, required_columns=required_columns)
+    elif extension == ".xlsx":
+        yield from _iter_xlsx_rows(file_obj, required_columns=required_columns)
+
+
+def validate_file_obj(file_obj, file_name):
+    with closing(iter_file_rows(file_obj, file_name)) as rows:
+        if next(rows, None) is None:
+            raise GlobalMetricsIndexingError(
+                "O arquivo não contém linhas de dados para importação."
+            )
 
 
 def index_prepared_rows(
@@ -113,68 +125,67 @@ def index_prepared_rows(
 
 
 def _get_supported_extension(file_name):
-    from harvest.global_metrics.constants import SUPPORTED_EXTENSIONS
-
     extension = Path(file_name).suffix.lower()
     if extension not in SUPPORTED_EXTENSIONS:
         raise GlobalMetricsIndexingError("Formato não suportado. Envie um arquivo .csv ou .xlsx.")
+
     return extension
 
 
-def _iter_rows(file_obj, extension, required_columns=None):
-    file_obj.seek(0)
-    if extension == ".csv":
-        yield from _iter_csv_rows(file_obj, required_columns=required_columns)
-    elif extension == ".xlsx":
-        yield from _iter_xlsx_rows(file_obj, required_columns=required_columns)
-    else:
-        raise GlobalMetricsIndexingError("Formato não suportado.")
-
-
-def _iter_csv_rows(file_obj, required_columns=None):
-    file_obj.seek(0)
+def _iter_csv_rows(file_obj, required_columns):
     wrapper = io.TextIOWrapper(file_obj, encoding="utf-8-sig", newline="")
 
-    reader = csv.reader(wrapper, delimiter=GLOBAL_METRICS_CSV_DELIMITER)
     try:
-        headers = next(reader)
-    except StopIteration as exc:
-        raise GlobalMetricsIndexingError("O arquivo CSV está vazio.") from exc
+        reader = csv.reader(wrapper, delimiter=GLOBAL_METRICS_CSV_DELIMITER)
+        headers = next(reader, None)
+        if headers is None:
+            raise GlobalMetricsIndexingError("O arquivo CSV está vazio.")
 
-    yield from _iter_data_rows(headers=headers, rows=reader, required_columns=required_columns)
+        yield from _iter_data_rows(headers=headers, rows=reader, required_columns=required_columns)
+    except UnicodeDecodeError as exc:
+        raise GlobalMetricsIndexingError("O arquivo CSV não pôde ser lido como UTF-8.") from exc
+    except csv.Error as exc:
+        raise GlobalMetricsIndexingError(f"Falha ao ler CSV: {exc}") from exc
+    finally:
+        # Evita que o fechamento do TextIOWrapper feche o arquivo subjacente do upload.
+        wrapper.detach()
 
 
-def _iter_xlsx_rows(file_obj, required_columns=None):
+def _iter_xlsx_rows(file_obj, required_columns):
+    source = _get_file_path(file_obj) or file_obj
+
     try:
-        CalamineWorkbook = importlib.import_module("python_calamine").CalamineWorkbook
-    except ImportError as exc:
-        raise GlobalMetricsIndexingError("A dependência python-calamine não está instalada.") from exc
+        with CalamineWorkbook.from_object(source) as workbook:
+            worksheet = workbook.get_sheet_by_index(0)
+            # O iterador do Calamine falha se a planilha não contém células.
+            if not worksheet.height:
+                raise GlobalMetricsIndexingError("O arquivo XLSX está vazio.")
 
-    file_path = _get_file_path(file_obj)
-    if not file_path:
-        raise GlobalMetricsIndexingError("python-calamine precisa de um arquivo local para ler XLSX.")
-
-    try:
-        workbook = CalamineWorkbook.from_path(file_path)
-        worksheet = workbook.get_sheet_by_index(0)
-        rows = worksheet.iter_rows() if hasattr(worksheet, "iter_rows") else iter(worksheet.to_python())
-        headers = next(rows)
-    except StopIteration as exc:
-        raise GlobalMetricsIndexingError("O arquivo XLSX está vazio.") from exc
-    except Exception as exc:
+            rows = worksheet.iter_rows()
+            headers = next(rows)
+            yield from _iter_data_rows(headers=headers, rows=rows, required_columns=required_columns)
+    except (CalamineError, OSError) as exc:
         raise GlobalMetricsIndexingError(f"Falha ao ler XLSX com python-calamine: {exc}") from exc
-
-    yield from _iter_data_rows(headers=headers, rows=rows, required_columns=required_columns)
 
 
 def _get_file_path(file_obj):
+    inner_file = getattr(file_obj, "file", None)
+    for source in (file_obj, inner_file):
+        if source is not None and hasattr(source, "temporary_file_path"):
+            return source.temporary_file_path()
+
+    # Uploads em memória não gravados ainda não têm caminho válido em disco.
+    if not getattr(file_obj, "_committed", True):
+        return None
+
     for candidate in (
         getattr(file_obj, "path", None),
-        getattr(getattr(file_obj, "file", None), "name", None),
+        getattr(inner_file, "name", None),
         getattr(file_obj, "name", None),
     ):
         if candidate and Path(candidate).is_absolute():
             return candidate
+
     return None
 
 
