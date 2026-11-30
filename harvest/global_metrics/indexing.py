@@ -1,6 +1,5 @@
 import csv
 import hashlib
-import importlib
 import io
 import json
 import logging
@@ -9,6 +8,7 @@ from pathlib import Path
 
 from django.conf import settings
 from opensearchpy.helpers import streaming_bulk
+from python_calamine import CalamineError, CalamineWorkbook
 from slugify import slugify
 
 from harvest.global_metrics.constants import (
@@ -142,37 +142,41 @@ def _iter_csv_rows(file_obj, required_columns):
         wrapper.detach()
 
 
-def _iter_xlsx_rows(file_obj, required_columns=None):
-    try:
-        CalamineWorkbook = importlib.import_module("python_calamine").CalamineWorkbook
-    except ImportError as exc:
-        raise GlobalMetricsIndexingError("A dependência python-calamine não está instalada.") from exc
-
-    file_path = _get_file_path(file_obj)
-    if not file_path:
-        raise GlobalMetricsIndexingError("python-calamine precisa de um arquivo local para ler XLSX.")
+def _iter_xlsx_rows(file_obj, required_columns):
+    source = _get_file_path(file_obj) or file_obj
 
     try:
-        workbook = CalamineWorkbook.from_path(file_path)
-        worksheet = workbook.get_sheet_by_index(0)
-        rows = worksheet.iter_rows() if hasattr(worksheet, "iter_rows") else iter(worksheet.to_python())
-        headers = next(rows)
-    except StopIteration as exc:
-        raise GlobalMetricsIndexingError("O arquivo XLSX está vazio.") from exc
-    except Exception as exc:
+        with CalamineWorkbook.from_object(source) as workbook:
+            worksheet = workbook.get_sheet_by_index(0)
+            # O iterador do Calamine falha se a planilha não contém células.
+            if not worksheet.height:
+                raise GlobalMetricsIndexingError("O arquivo XLSX está vazio.")
+
+            rows = worksheet.iter_rows()
+            headers = next(rows)
+            yield from _iter_data_rows(headers=headers, rows=rows, required_columns=required_columns)
+    except (CalamineError, OSError) as exc:
         raise GlobalMetricsIndexingError(f"Falha ao ler XLSX com python-calamine: {exc}") from exc
-
-    yield from _iter_data_rows(headers=headers, rows=rows, required_columns=required_columns)
 
 
 def _get_file_path(file_obj):
+    inner_file = getattr(file_obj, "file", None)
+    for source in (file_obj, inner_file):
+        if source is not None and hasattr(source, "temporary_file_path"):
+            return source.temporary_file_path()
+
+    # Uploads em memória não gravados ainda não têm caminho válido em disco.
+    if not getattr(file_obj, "_committed", True):
+        return None
+
     for candidate in (
         getattr(file_obj, "path", None),
-        getattr(getattr(file_obj, "file", None), "name", None),
+        getattr(inner_file, "name", None),
         getattr(file_obj, "name", None),
     ):
         if candidate and Path(candidate).is_absolute():
             return candidate
+
     return None
 
 
