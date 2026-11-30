@@ -3,6 +3,7 @@ import hashlib
 import io
 import json
 import logging
+from contextlib import closing
 from datetime import date, datetime
 from pathlib import Path
 
@@ -64,6 +65,14 @@ def iter_file_rows(file_obj, file_name, required_columns=None):
         yield from _iter_csv_rows(file_obj, required_columns=required_columns)
     elif extension == ".xlsx":
         yield from _iter_xlsx_rows(file_obj, required_columns=required_columns)
+
+
+def validate_file_obj(file_obj, file_name):
+    with closing(iter_file_rows(file_obj, file_name)) as rows:
+        if next(rows, None) is None:
+            raise GlobalMetricsIndexingError(
+                "O arquivo não contém linhas de dados para importação."
+            )
 
 
 def index_prepared_rows(

@@ -7,9 +7,11 @@ from unittest.mock import MagicMock, call, patch
 
 from django.core.files.uploadedfile import SimpleUploadedFile
 from django.db import OperationalError
+from django.forms import modelform_factory
 from django.test import SimpleTestCase, TestCase, override_settings
 from django.utils import timezone
 from lxml import etree
+from openpyxl import Workbook
 from opensearchpy.exceptions import NotFoundError, TransportError
 
 from core.users.models import User
@@ -92,6 +94,29 @@ from .tasks import (
     retry_harvest_failed_articles,
 )
 
+GLOBAL_METRICS_SAMPLE_HEADERS = (
+    "baseid",
+    "issns",
+    "year",
+    "country",
+    "scopus_active_in_the_year",
+    "wos_active_in_the_year",
+    "scielo_active_and_valid_in_the_year",
+)
+GLOBAL_METRICS_SAMPLE_ROW = ("B1", "1234-5678", "2024", "Brasil", "1", "0", "1")
+
+
+def _build_xlsx_bytes(*rows):
+    workbook = Workbook()
+    worksheet = workbook.active
+
+    for row in rows:
+        worksheet.append(row)
+
+    buffer = io.BytesIO()
+    workbook.save(buffer)
+    return buffer.getvalue()
+
 
 class GlobalMetricsUploadFileTests(TestCase):
     def setUp(self):
@@ -157,6 +182,42 @@ class GlobalMetricsUploadFileTests(TestCase):
         overwrite_media_storage.save(storage_path, SimpleUploadedFile("metrics.xlsx", b"v1"))
         available_name = overwrite_media_storage.get_available_name(storage_path)
         self.assertEqual(available_name, storage_path)
+
+    @patch("harvest.tasks.process_global_metrics_upload_file.delay")
+    def test_upload_form_validates_file_content_and_preserves_valid_uploads(self, mock_delay):
+        upload_form = modelform_factory(
+            GlobalMetricsUploadFile,
+            form=GlobalMetricsUploadFile.base_form_class,
+            fields=("file",),
+        )
+        invalid_uploads = (
+            (_build_xlsx_bytes(GLOBAL_METRICS_SAMPLE_HEADERS), "não contém linhas de dados"),
+            (_build_xlsx_bytes(), "O arquivo XLSX está vazio"),
+        )
+
+        for payload, expected_error in invalid_uploads:
+            with self.subTest(expected_error=expected_error):
+                form = upload_form(data={}, files={"file": SimpleUploadedFile("metrics.xlsx", payload)})
+                self.assertFalse(form.is_valid())
+                self.assertIn(expected_error, form.errors["file"][0])
+
+        csv_header = ";".join(GLOBAL_METRICS_SAMPLE_HEADERS)
+        csv_row = ";".join(GLOBAL_METRICS_SAMPLE_ROW)
+        payload = f"{csv_header}\n{csv_row}\n".encode("utf-8")
+
+        with tempfile.TemporaryDirectory() as media_root, override_settings(MEDIA_ROOT=media_root):
+            form = upload_form(
+                data={},
+                files={"file": SimpleUploadedFile("metrics.csv", payload)},
+                instance=GlobalMetricsUploadFile(creator=self.user),
+            )
+            self.assertTrue(form.is_valid(), form.errors)
+
+            with self.captureOnCommitCallbacks(execute=True):
+                upload_file = form.save()
+
+            with upload_file.file.open("rb") as stored_file:
+                self.assertEqual(stored_file.read(), payload)
 
 
 class GlobalMetricsUploadTaskTests(SimpleTestCase):
@@ -383,9 +444,7 @@ class GlobalMetricsUploadTaskTests(SimpleTestCase):
 
     def test_global_metrics_upload_accepts_required_columns(self):
         file_obj = io.BytesIO(
-            b"baseid;issns;year;country;scopus_active_in_the_year;wos_active_in_the_year;"
-            b"scielo_active_and_valid_in_the_year\n"
-            b"B1;1234-5678;2024;Brasil;1;0;1\n"
+            (";".join(GLOBAL_METRICS_SAMPLE_HEADERS) + "\n" + ";".join(GLOBAL_METRICS_SAMPLE_ROW) + "\n").encode("utf-8")
         )
 
         rows = list(

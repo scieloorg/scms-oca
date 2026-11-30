@@ -22,6 +22,10 @@ from wagtail.models import ParentalKey
 from core.forms import CoreAdminModelForm
 from core.models import CommonControlField
 from harvest.global_metrics.constants import SUPPORTED_EXTENSIONS
+from harvest.global_metrics.indexing import (
+    GlobalMetricsIndexingError,
+    validate_file_obj,
+)
 from harvest.storage import global_metrics_upload_path, overwrite_media_storage
 
 DB_FINALIZATION_MAX_ATTEMPTS = 3
@@ -99,16 +103,33 @@ class GlobalMetricsUploadFile(CommonControlField):
 
     def clean(self):
         super().clean()
-        if not self.file:
+        upload = self.file
+        if not upload:
             return
 
-        extension = Path(self.file.name).suffix.lower()
+        extension = Path(upload.name).suffix.lower()
         if extension not in SUPPORTED_EXTENSIONS:
             raise ValidationError(
                 {"file": _("Envie um arquivo com extensão .csv ou .xlsx.")}
             )
-        if self.file.size == 0:
+
+        if upload.size == 0:
             raise ValidationError({"file": _("O arquivo enviado está vazio.")})
+
+        if upload._committed and not self._state.adding:
+            return
+
+        was_closed = upload.closed
+        if was_closed:
+            upload.open("rb")
+
+        try:
+            validate_file_obj(upload, upload.name)
+        except GlobalMetricsIndexingError as exc:
+            raise ValidationError({"file": str(exc)}) from exc
+        finally:
+            if was_closed:
+                upload.close()
 
     def save(self, *args, **kwargs):
         update_fields = kwargs.get("update_fields")
