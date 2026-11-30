@@ -14,6 +14,7 @@ from slugify import slugify
 from harvest.global_metrics.constants import (
     GLOBAL_METRICS_CSV_DELIMITER,
     GLOBAL_METRICS_REQUIRED_COLUMNS,
+    SUPPORTED_EXTENSIONS,
 )
 from harvest.global_metrics.parsing import as_values, issn_terms
 from search_gateway.client import get_opensearch_client
@@ -45,7 +46,7 @@ def index_file_obj(
         rows=iter_file_rows(
             file_obj=file_obj,
             file_name=file_name,
-            required_columns=required_columns or GLOBAL_METRICS_REQUIRED_COLUMNS,
+            required_columns=required_columns,
         ),
         file_name=file_name,
         extension=_get_supported_extension(file_name),
@@ -56,11 +57,13 @@ def index_file_obj(
 
 def iter_file_rows(file_obj, file_name, required_columns=None):
     extension = _get_supported_extension(file_name)
-    yield from _iter_rows(
-        file_obj=file_obj,
-        extension=extension,
-        required_columns=required_columns or GLOBAL_METRICS_REQUIRED_COLUMNS,
-    )
+    required_columns = required_columns or GLOBAL_METRICS_REQUIRED_COLUMNS
+    file_obj.seek(0)
+
+    if extension == ".csv":
+        yield from _iter_csv_rows(file_obj, required_columns=required_columns)
+    elif extension == ".xlsx":
+        yield from _iter_xlsx_rows(file_obj, required_columns=required_columns)
 
 
 def index_prepared_rows(
@@ -113,22 +116,11 @@ def index_prepared_rows(
 
 
 def _get_supported_extension(file_name):
-    from harvest.global_metrics.constants import SUPPORTED_EXTENSIONS
-
     extension = Path(file_name).suffix.lower()
     if extension not in SUPPORTED_EXTENSIONS:
         raise GlobalMetricsIndexingError("Formato não suportado. Envie um arquivo .csv ou .xlsx.")
+
     return extension
-
-
-def _iter_rows(file_obj, extension, required_columns=None):
-    file_obj.seek(0)
-    if extension == ".csv":
-        yield from _iter_csv_rows(file_obj, required_columns=required_columns)
-    elif extension == ".xlsx":
-        yield from _iter_xlsx_rows(file_obj, required_columns=required_columns)
-    else:
-        raise GlobalMetricsIndexingError("Formato não suportado.")
 
 
 def _iter_csv_rows(file_obj, required_columns=None):
