@@ -123,17 +123,23 @@ def _get_supported_extension(file_name):
     return extension
 
 
-def _iter_csv_rows(file_obj, required_columns=None):
-    file_obj.seek(0)
+def _iter_csv_rows(file_obj, required_columns):
     wrapper = io.TextIOWrapper(file_obj, encoding="utf-8-sig", newline="")
 
-    reader = csv.reader(wrapper, delimiter=GLOBAL_METRICS_CSV_DELIMITER)
     try:
-        headers = next(reader)
-    except StopIteration as exc:
-        raise GlobalMetricsIndexingError("O arquivo CSV está vazio.") from exc
+        reader = csv.reader(wrapper, delimiter=GLOBAL_METRICS_CSV_DELIMITER)
+        headers = next(reader, None)
+        if headers is None:
+            raise GlobalMetricsIndexingError("O arquivo CSV está vazio.")
 
-    yield from _iter_data_rows(headers=headers, rows=reader, required_columns=required_columns)
+        yield from _iter_data_rows(headers=headers, rows=reader, required_columns=required_columns)
+    except UnicodeDecodeError as exc:
+        raise GlobalMetricsIndexingError("O arquivo CSV não pôde ser lido como UTF-8.") from exc
+    except csv.Error as exc:
+        raise GlobalMetricsIndexingError(f"Falha ao ler CSV: {exc}") from exc
+    finally:
+        # Evita que o fechamento do TextIOWrapper feche o arquivo subjacente do upload.
+        wrapper.detach()
 
 
 def _iter_xlsx_rows(file_obj, required_columns=None):
