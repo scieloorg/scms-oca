@@ -100,3 +100,32 @@ class OpenSearchClientTests(SimpleTestCase):
             index="silver_scientific_production-000002",
             name="scientific_production",
         )
+
+    @patch("etl.client.get_opensearch_client")
+    def test_find_document_indices_maps_each_id_to_its_physical_index(self, get_client):
+        mock_client = Mock()
+        mock_client.search.return_value = {
+            "hits": {
+                "hits": [
+                    {"_index": "silver_openalex-000002", "_id": "https://openalex.org/W1"},
+                ]
+            }
+        }
+        get_client.return_value = mock_client
+
+        client = OpenSearchClient()
+        index_by_id = client.find_document_indices(
+            "silver_openalex-*",
+            {"https://openalex.org/W1", "https://openalex.org/W2"},
+        )
+
+        self.assertEqual(index_by_id, {"https://openalex.org/W1": "silver_openalex-000002"})
+        search_kwargs = mock_client.search.call_args.kwargs
+        self.assertEqual(search_kwargs["index"], "silver_openalex-*")
+        self.assertCountEqual(
+            search_kwargs["body"]["query"]["ids"]["values"],
+            ["https://openalex.org/W1", "https://openalex.org/W2"],
+        )
+        self.assertIs(search_kwargs["body"]["_source"], False)
+        self.assertEqual(search_kwargs["body"]["size"], 2)
+
