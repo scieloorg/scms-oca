@@ -24,6 +24,19 @@ class OpenSearchClient:
     def index_exists(self, index_name: str) -> bool:
         return self.client.indices.exists(index=index_name)
 
+    def find_document_indices(self, index: str, doc_ids) -> dict[str, str]:
+        """Retorna, para cada ``_id`` encontrado em ``index``, o índice físico onde ele está."""
+        doc_ids = list(doc_ids)
+        response = self.client.search(
+            index=index,
+            body={
+                "query": {"ids": {"values": doc_ids}},
+                "_source": False,
+                "size": len(doc_ids),
+            },
+        )
+        return {hit["_id"]: hit["_index"] for hit in response["hits"]["hits"]}
+
     def ensure_rollover_index(
         self,
         *,
