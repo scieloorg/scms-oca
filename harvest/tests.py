@@ -1717,6 +1717,7 @@ class HarvestOpenAlexSnapshotTests(TestCase):
         self.open_search = self.mock_client_class.return_value
         self.open_search.client.search.return_value = {"hits": {"hits": []}}
         self.open_search.client.bulk.return_value = {"errors": False, "items": []}
+        self.open_search.find_document_indices.return_value = {}
         self.manifest_url = (
             "https://openalex.s3.amazonaws.com/data/jsonl/works/manifest.json"
         )
@@ -2084,7 +2085,34 @@ class HarvestOpenAlexSnapshotTests(TestCase):
         )
         self.assertEqual(indexed, 1)
         requeue_items.assert_called_once_with({openalex_id})
-        self.open_search.client.search.assert_not_called()
+        self.open_search.find_document_indices.assert_called_once_with(
+            "silver_openalex-*",
+            {openalex_id},
+        )
+
+    @patch("harvest.harvesters.openalex.requeue_etl_items_for_openalex_updates")
+    def test_index_openalex_batch_reindexes_existing_document_on_physical_index(
+        self,
+        requeue_items,
+    ):
+        openalex_id = "https://openalex.org/W2"
+        physical_index = "silver_openalex-000002"
+        source = {"ids": {"openalex": openalex_id}, "title": "Updated work"}
+        requeue_items.return_value = 1
+        self.open_search.find_document_indices.return_value = {
+            openalex_id: physical_index,
+        }
+
+        indexed = index_openalex_batch(self.open_search, [(openalex_id, source)])
+
+        bulk_body = self.open_search.client.bulk.call_args.kwargs["body"]
+        self.assertEqual(
+            bulk_body[0]["index"],
+            {"_index": physical_index, "_id": openalex_id},
+        )
+        self.assertEqual(bulk_body[1], source)
+        self.assertEqual(indexed, 1)
+        requeue_items.assert_called_once_with({openalex_id})
 
     @patch("harvest.harvesters.openalex.requeue_etl_items_for_openalex_updates")
     def test_index_openalex_batch_does_not_requeue_when_bulk_fails(

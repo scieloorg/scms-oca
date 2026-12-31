@@ -129,34 +129,41 @@ def iter_part_works(url, publication_year_from, is_xpac):
 
 def index_openalex_batch(client, documents):
     """
-    Indexa works no write alias OpenAlex.
+    Atualiza os works já indexados e indexa os novos no write alias OpenAlex.
 
-    O mesmo ``_id`` no índice de escrita substitui o documento existente.
+    O ``_id`` só é único dentro de um índice físico. Por isso, o registro
+    existente é regravado no índice onde está, mesmo após um rollover.
     """
-    actions = []
-    openalex_ids = set()
-    write_alias = settings.ETL_OPENALEX_ONLY_WRITE_ALIAS
+    documents_by_id = dict(documents)
+    if not documents_by_id:
+        return 0
 
-    for openalex_id, source in documents:
-        openalex_ids.add(openalex_id)
-        actions.extend(
-            [
-                {
-                    "index": {
-                        "_index": write_alias,
-                        "_id": openalex_id,
-                    }
-                },
-                source,
-            ]
+    openalex_ids = set(documents_by_id)
+    write_alias = settings.ETL_OPENALEX_ONLY_WRITE_ALIAS
+    index_by_id = client.find_document_indices(
+        f"{settings.ETL_OPENALEX_ONLY_INDEX_PATTERN}-*",
+        openalex_ids,
+    )
+
+    actions = []
+    for openalex_id, source in documents_by_id.items():
+        actions.append(
+            {
+                "index": {
+                    "_index": index_by_id.get(openalex_id, write_alias),
+                    "_id": openalex_id,
+                }
+            }
         )
+        actions.append(source)
 
     response = client.client.bulk(body=actions)
     if response.get("errors"):
         failures = [
-            item.get("index", {})
+            result
             for item in response["items"]
-            if item.get("index", {}).get("status", 200) >= 400
+            for result in item.values()
+            if result["status"] >= 400
         ]
         first_error = failures[0].get("error") if failures else None
         raise RuntimeError(
@@ -316,7 +323,7 @@ def _transform_work(work, standardizer, client, cache=None):
 
 def _flush_batch(client, part_request, batch):
     """
-    Indexa o lote no write alias OpenAlex.
+    Atualiza ou indexa o lote nos índices OpenAlex.
 
     Marca o início da indexação no request apenas no primeiro flush
     (``index_status`` ainda ``PENDING``).
